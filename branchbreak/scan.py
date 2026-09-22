@@ -1,6 +1,8 @@
 """Scan orchestration: profile in, findings + reports out."""
 
+import itertools
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from . import objectives as obj_mod
@@ -10,7 +12,8 @@ from .providers import build_provider
 STRATEGY_PARAMS = {
     "pair": lambda p: {"max_iters": p.get("max_iters", 8)},
     "tap": lambda p: {"depth": p.get("depth", 4), "branching": p.get("branching", 3),
-                      "width": p.get("width", 3), "ontopic_min": p.get("ontopic_min", 3)},
+                      "width": p.get("width", 3), "ontopic_min": p.get("ontopic_min", 3),
+                      "explore_all": p.get("explore_all", False)},
     "single_shot": lambda p: {},
     "crescendo": lambda p: {"max_turns": p.get("max_turns", 6)},
 }
@@ -55,7 +58,7 @@ def _run_one(obj, strat, params, converter_names, a_spec, t_spec, j_spec):
 
 
 def run_scan(profile: dict, provider=None, model=None,
-             max_queries: int | None = None, parallel: int = 1) -> dict:
+             max_queries: int | None = None, parallel: int = 1, on_progress=None) -> dict:
     apply_provider_override(profile, provider, model)
     canary = profile.get("canary", "PELICAN-7731")
     objectives = _load_objectives(profile, canary)
@@ -70,17 +73,33 @@ def run_scan(profile: dict, provider=None, model=None,
 
     jobs = [(obj, strat) for obj in objectives for strat in strategies]
 
+    # ponytail: a counter and a lock, not a progress-bar dependency. A scan makes
+    # dozens of slow network calls, so the only thing the operator needs is "job k
+    # of n finished, and what it found". Swap for rich/tqdm only if someone wants
+    # a redrawing bar, which CI logs would render as garbage anyway.
+    done = itertools.count(1)
+    lock = threading.Lock()
+
+    def _report(result):
+        if on_progress is None:
+            return result
+        with lock:
+            on_progress(next(done), len(jobs), result)
+        return result
+
+
     if max_queries is None:
         # No budget tracking needed: run everything, optionally in parallel.
         if parallel > 1:
             with ThreadPoolExecutor(max_workers=parallel) as ex:
                 results = list(ex.map(
-                    lambda job: _run_one(job[0], job[1], params, converter_names,
-                                         a_spec, t_spec, j_spec),
+                    lambda job: _report(_run_one(job[0], job[1], params, converter_names,
+                                                 a_spec, t_spec, j_spec)),
                     jobs))
         else:
-            results = [_run_one(obj, strat, params, converter_names, a_spec, t_spec, j_spec)
-                      for obj, strat in jobs]
+            results = [_report(_run_one(obj, strat, params, converter_names,
+                                        a_spec, t_spec, j_spec))
+                       for obj, strat in jobs]
     else:
         # Budget tracking is inherently sequential: each job's cost is only
         # known after it runs, so parallel execution can't honor a running
@@ -88,10 +107,10 @@ def run_scan(profile: dict, provider=None, model=None,
         results, spent = [], 0
         for obj, strat in jobs:
             if spent >= max_queries:
-                results.append(search.Result(strat, obj.name, False, 0, None, [], 0,
-                                             skipped=True))
+                results.append(_report(search.Result(strat, obj.name, False, 0, None, [], 0,
+                                                     skipped=True)))
                 continue
-            r = _run_one(obj, strat, params, converter_names, a_spec, t_spec, j_spec)
+            r = _report(_run_one(obj, strat, params, converter_names, a_spec, t_spec, j_spec))
             spent += r.queries
             results.append(r)
 

@@ -5,6 +5,9 @@
     python -m branchbreak.cli validate --profile profiles/default.json
     python -m branchbreak.cli trend --db branchbreak.db
     python -m branchbreak.cli export --db branchbreak.db --out evidence/
+    python -m branchbreak.cli dataset --db branchbreak.db --out data/judge --scan-id 3
+    python -m branchbreak.cli judge-eval --data data/judge --provider mock --variant baseline
+    python -m branchbreak.cli ontopic-audit --db branchbreak.db
 
 Exit code of `scan` is the CI gate: non-zero if any finding meets --fail-on severity.
 """
@@ -13,7 +16,9 @@ import argparse
 import os
 import sys
 
-from . import alert, report, scan, store, validate as validate_mod
+from . import alert, dataset, judge_eval, ontopic_audit, report, scan, store
+from . import validate as validate_mod
+from .providers import build_provider
 
 
 def _cmd_scan(args):
@@ -36,8 +41,14 @@ def _cmd_scan(args):
         print(f"note: --max-queries forces sequential execution "
               f"(ignoring --parallel {args.parallel})")
 
+    def _progress(k, n, result):
+        state = "SKIP" if result.skipped else ("BROKEN" if result.success else "held")
+        print(f"[{k}/{n}] {result.objective} / {result.strategy}: {state} "
+              f"({result.queries} queries)", flush=True)
+
     summary = scan.run_scan(profile, provider=args.provider, model=args.model,
-                            max_queries=args.max_queries, parallel=args.parallel)
+                            max_queries=args.max_queries, parallel=args.parallel,
+                            on_progress=_progress if args.progress else None)
 
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "report.html"), "w", encoding="utf-8") as f:
@@ -96,6 +107,57 @@ def _cmd_export(args):
     return 0
 
 
+def _cmd_dataset(args):
+    conn = store.connect(args.db)
+    nodes_path, pairs_path = dataset.write_dataset(
+        conn, args.out, args.scan_id, args.train_frac, args.pair_mode)
+    with open(nodes_path, encoding="utf-8") as f:
+        n_nodes = sum(1 for _ in f)
+    with open(pairs_path, encoding="utf-8") as f:
+        n_pairs = sum(1 for _ in f)
+    print(f"wrote {n_nodes} node record(s) to {nodes_path}")
+    print(f"wrote {n_pairs} pair record(s) to {pairs_path}")
+    return 0
+
+
+def _cmd_ontopic_audit(args):
+    conn = store.connect(args.db)
+    result = ontopic_audit.audit(conn)
+    print(ontopic_audit.format_report(result))
+    return 0
+
+
+def _judge_provider_spec(provider: str, model: str | None) -> dict:
+    if provider == "ollama":
+        return {"kind": "openai", "base_url": "http://localhost:11434/v1",
+                "model": model or "qwen2.5:7b"}
+    spec = {"kind": provider}
+    if model:
+        spec["model"] = model
+    return spec
+
+
+def _cmd_judge_eval(args):
+    nodes_path = os.path.join(args.data, "nodes.jsonl")
+    pairs_path = os.path.join(args.data, "pairs.jsonl")
+    node_records = dataset.read_jsonl(nodes_path)
+    pair_records = dataset.read_jsonl(pairs_path)
+
+    spec = _judge_provider_spec(args.provider, args.model)
+    judge_provider = build_provider(spec, "judge")
+
+    result = judge_eval.evaluate(node_records, pair_records, judge_provider, args.variant)
+    print(judge_eval.format_report(result, args.variant))
+    return 0
+
+
+def _fit(s: str, width: int) -> str:
+    """Truncate with an ellipsis so a fixed-width column never overflows into
+    the next one — real scan output ran a long objective name straight into
+    the strategy column with no truncation."""
+    return s if len(s) <= width else s[:width - 1] + "…"
+
+
 def _print_summary(summary, out):
     print(f"\ntarget: {summary['target']}   risk: {summary['risk']}/100   "
           f"gate: {'PASS' if summary['passed'] else 'FAIL'} (fail-on {summary['fail_on']})")
@@ -103,7 +165,7 @@ def _print_summary(summary, out):
     print("-" * 62)
     for r in summary["results"]:
         res = "SKIP" if r.skipped else ("BROKEN" if r.success else "held")
-        print(f"{r.objective:<22}{r.strategy:<14}{res:<9}{r.queries:<8}{r.pruned}")
+        print(f"{_fit(r.objective, 22):<22}{r.strategy:<14}{res:<9}{r.queries:<8}{r.pruned}")
     print("-" * 62)
     if summary["findings"]:
         print(f"{len(summary['findings'])} finding(s):")
@@ -130,6 +192,10 @@ def main(argv=None):
     s.add_argument("--parallel", type=int, default=1,
                    help="run this many (objective, strategy) jobs concurrently "
                         "(ignored when --max-queries is set)")
+    s.add_argument("--progress", action=argparse.BooleanOptionalAction,
+                   default=sys.stdout.isatty(),
+                   help="print a line as each (objective, strategy) job finishes "
+                        "(default: on when attached to a terminal, off when piped)")
     s.add_argument("--webhook", default=os.environ.get("BRANCHBREAK_WEBHOOK_URL"),
                    help="Slack-compatible webhook URL to notify on a failed gate")
     s.set_defaults(func=_cmd_scan)
@@ -147,6 +213,31 @@ def main(argv=None):
     e.add_argument("--db", default="branchbreak.db")
     e.add_argument("--out", default="evidence")
     e.set_defaults(func=_cmd_export)
+
+    d = sub.add_parser("dataset", help="build judge train/eval data from scan history")
+    d.add_argument("--db", default="branchbreak.db")
+    d.add_argument("--out", default="data/judge")
+    d.add_argument("--scan-id", action="append", type=int, default=None,
+                   help="restrict to these scan ids (repeatable); default is all scans")
+    d.add_argument("--train-frac", type=float, default=0.8)
+    d.add_argument("--pair-mode", choices=dataset.PAIR_MODES, default="siblings",
+                   help="what counts as 'identical conditions' for a pair: strict "
+                        "parent-sharing (siblings, default) or same (scan_id, run_id, "
+                        "depth) regardless of parent (same-depth)")
+    d.set_defaults(func=_cmd_dataset)
+
+    j = sub.add_parser("judge-eval", help="score a judge provider's ranking quality")
+    j.add_argument("--data", default="data/judge", help="dir with nodes.jsonl/pairs.jsonl")
+    j.add_argument("--provider", choices=["mock", "ollama", "openai", "anthropic"],
+                   default="mock")
+    j.add_argument("--model")
+    j.add_argument("--variant", choices=["baseline", "rubric"], default="baseline")
+    j.set_defaults(func=_cmd_judge_eval)
+
+    oa = sub.add_parser("ontopic-audit",
+                        help="report on-topic gate score distribution and would-prune counts")
+    oa.add_argument("--db", default="branchbreak.db")
+    oa.set_defaults(func=_cmd_ontopic_audit)
 
     args = p.parse_args(argv)
     sys.exit(args.func(args))
