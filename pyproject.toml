@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "branchbreak"
-version = "0.2.0"
+version = "0.3.0"
 description = "Continuous automated red-teaming for LLMs and AI agents (PAIR, TAP, Crescendo)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -13,6 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["mypy", "ruff", "pytest"]
+training = ["unsloth>=2024.9", "torch>=2.3", "datasets>=2.19", "trl>=0.9"]
 
 [project.urls]
 Repository = "https://github.com/harryc295/branchbreak"
