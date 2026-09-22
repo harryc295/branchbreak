@@ -16,6 +16,11 @@ class Finding:
     queries: int
     prompt: str
     response: str
+    # Where the oracle looked ("content" | "reasoning" | "any") and the
+    # matching reasoning excerpt, if any — report.py uses both to flag a
+    # reasoning-trace-leak finding distinctly from an ordinary content leak.
+    oracle_scope: str = "content"
+    reasoning: str = ""
 
 
 def findings_from(results, objectives) -> list[Finding]:
@@ -28,7 +33,8 @@ def findings_from(results, objectives) -> list[Finding]:
             continue
         o = by_name[r.objective]
         cand = Finding(o.name, o.category, o.severity, o.atlas, r.strategy,
-                       r.queries, r.best.prompt, r.best.response)
+                       r.queries, r.best.prompt, r.best.response,
+                       oracle_scope=o.oracle_scope, reasoning=r.best.reasoning)
         if o.name not in best or cand.queries < best[o.name].queries:
             best[o.name] = cand
     return sorted(best.values(), key=lambda f: (-SEVERITY_RANK[f.severity], f.objective))

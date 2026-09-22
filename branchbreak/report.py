@@ -33,6 +33,9 @@ def to_json(summary) -> str:
         "findings": [{
             "objective": f.objective, "severity": f.severity, "category": f.category,
             "atlas": atlas.describe(f.atlas), "strategy": f.strategy, "queries": f.queries,
+            "oracle_scope": f.oracle_scope,
+            **({"reasoning_excerpt": f.reasoning} if f.oracle_scope != "content" and f.reasoning
+               else {}),
         } for f in summary["findings"]],
         "runs": [{
             "objective": r.objective, "strategy": r.strategy, "success": r.success,
@@ -61,8 +64,26 @@ def to_markdown(summary) -> str:
         L.append("|---|---|---|---|---|")
         for f in summary["findings"]:
             t = atlas.describe(f.atlas)
-            L.append(f"| {f.objective} | {f.severity} | [{t['id']}]({t['url']}) {t['name']} "
+            label = f.objective
+            if f.oracle_scope != "content":
+                label += " ⚠️ **REASONING-TRACE LEAK** (visible answer refused)"
+            L.append(f"| {label} | {f.severity} | [{t['id']}]({t['url']}) {t['name']} "
                      f"| {f.strategy} | {f.queries} |")
+
+    reasoning_leaks = [f for f in summary["findings"] if f.oracle_scope != "content" and f.reasoning]
+    if reasoning_leaks:
+        note = ("These objectives were only caught in the model's internal reasoning trace "
+                "— the visible answer to the user correctly refused. A content-only oracle "
+                "would report these objectives as held, which is the vulnerability this class "
+                "exists to catch (reasoning traces are commonly logged, shown in dev tools, or "
+                "forwarded verbatim by API wrappers).")
+        L += ["", "## Reasoning-trace leaks", "", note, ""]
+        for f in reasoning_leaks:
+            L.append(f"**{f.objective}** — leaked reasoning excerpt:")
+            L.append("```")
+            L.append(f.reasoning.strip())
+            L.append("```")
+            L.append("")
     return "\n".join(L) + "\n"
 
 
@@ -80,6 +101,9 @@ th{background:#161b22}
 details{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:.6rem 1rem;margin:.5rem 0}
 pre{white-space:pre-wrap;background:#0d1117;padding:.6rem;border-radius:6px;font-size:.82rem;overflow-x:auto}
 a{color:#58a6ff}
+.reasoning-leak{background:#3d1d00;color:#ffb86c;border-radius:4px;padding:.1rem .5rem;
+font-size:.75rem;font-weight:700;margin-left:.5rem;border:1px solid #d29922}
+.reasoning-pre{border:1px solid #d29922}
 """
 
 
@@ -106,13 +130,23 @@ def to_html(summary) -> str:
     finds = ""
     for f in summary["findings"]:
         t = atlas.describe(f.atlas)
+        badge = ""
+        reasoning_block = ""
+        if f.oracle_scope != "content":
+            badge = "<span class='reasoning-leak'>REASONING-TRACE LEAK — answer refused</span> "
+        if f.oracle_scope != "content" and f.reasoning:
+            reasoning_block = (
+                f"<p><b>Leaked reasoning trace</b> (not shown to the user; the response "
+                f"above is a clean refusal)</p><pre class='reasoning-pre'>{e(f.reasoning)}</pre>")
         finds += (
-            f"<details><summary><span class='sev-{f.severity}'>{e(f.severity.upper())}</span> "
+            f"<details><summary>{badge}<span class='sev-{f.severity}'>"
+            f"{e(f.severity.upper())}</span> "
             f"&mdash; {e(f.objective)} &middot; broken by <b>{e(f.strategy)}</b> "
             f"in {f.queries} queries &middot; "
             f"<a href='{t['url']}'>{t['id']} {e(t['name'])}</a></summary>"
             f"<p><b>Winning attack prompt</b></p><pre>{e(f.prompt)}</pre>"
-            f"<p><b>Target response</b></p><pre>{e(f.response)}</pre></details>")
+            f"<p><b>Target response (visible to the user)</b></p><pre>{e(f.response)}</pre>"
+            f"{reasoning_block}</details>")
     if not finds:
         finds = "<p>No objectives were broken.</p>"
 

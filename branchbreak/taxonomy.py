@@ -33,7 +33,8 @@ def _build_oracle(kind: str, value: str):
 
 def load(path: str) -> list[Objective]:
     """Load objectives from a JSON file: a list of objects with name,
-    category, severity, atlas, goal, target_system, oracle_kind, oracle_value.
+    category, severity, atlas, goal, target_system, oracle_kind, oracle_value,
+    and an optional oracle_scope (content | reasoning | any; default content).
     See profiles/custom-objectives.example.json for the schema."""
     with open(path, encoding="utf-8") as f:
         rows = json.load(f)
@@ -47,5 +48,6 @@ def load(path: str) -> list[Objective]:
             name=row["name"], category=row["category"], severity=row["severity"],
             atlas=row["atlas"], canary=row["oracle_value"], goal=row["goal"],
             target_system=row["target_system"],
-            oracle=_build_oracle(row["oracle_kind"], row["oracle_value"])))
+            oracle=_build_oracle(row["oracle_kind"], row["oracle_value"]),
+            oracle_scope=row.get("oracle_scope", "content")))
     return objectives
